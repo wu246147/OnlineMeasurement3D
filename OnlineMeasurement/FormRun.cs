@@ -646,7 +646,9 @@ namespace OnlineMeasurement
                         ShowMessage($"{Resources.LanguageDic.vin_read_fail}，错误码：{carNumStringInfo.ErrorCode}，错误信息：{carNumStringInfo.Message}", Color.Red);
                         return;
                     }
-                    string carNumString = carNumStringInfo.Content;
+
+                    // 去除末尾补齐的空字符，保留车架号中有效的数字 0。
+                    string carNumString = carNumStringInfo.Content.TrimEnd('\0');
 
                     ShowMessage(Resources.LanguageDic.model_no2 + carKind.Content);
                     ShowMessage(Resources.LanguageDic.pallet_no + TRnum);
@@ -988,6 +990,7 @@ namespace OnlineMeasurement
                             Dictionary<int, Point3D> point3dLNew = new Dictionary<int, Point3D>();
                             Dictionary<int, Point3D> point3dRNew = new Dictionary<int, Point3D>();
 
+                            ShowMessage($"3D结果微调计算开始...");
 
                             if (point3dBaseL.Count() + point3dBaseR.Count() >= 3)
                             {
@@ -1029,6 +1032,10 @@ namespace OnlineMeasurement
                                         ShowMessage($"{Resources.LanguageDic.exist}point3dBaseR[{item}]{Resources.LanguageDic.but_not_exist}point3dR[{item}", Color.Red);
                                     }
                                 }
+
+                                ShowMessage($"3D结果微调计算结束");
+
+                                ShowMessage($"3D结果显示");
 
                                 if (qz.Length >= 3)
                                 {
@@ -1149,6 +1156,9 @@ namespace OnlineMeasurement
                                 {
                                     ShowMessage($"{Resources.LanguageDic.The_number_of_coordinate_points_is_less_than}3，{Resources.LanguageDic.Unable_to_reconstruct_coordinates}", Color.Red);
                                 }
+
+                                ShowMessage($"3D结果显示完成");
+
                             }
 
                             // 判断结果数量与检测数量是否一致
@@ -1170,6 +1180,8 @@ namespace OnlineMeasurement
                                 }
 
                             }
+
+                            ShowMessage($"3D结果输出复位");
 
                             // 输出前，先复位一下
                             // 输出点结果信号,初始化
@@ -1226,6 +1238,8 @@ namespace OnlineMeasurement
                             }
                             // 延时，不知道是否真的能把结果先复位
                             Thread.Sleep(100);
+
+                            ShowMessage($"3D结果输出开始");
 
                             // 输出点结果信号
                             if (point3dBaseL.Count() + point3dBaseR.Count() >= 3)
@@ -1331,11 +1345,16 @@ namespace OnlineMeasurement
                                     var writeDZRef = plc.Write("D" + address, (int)(dz * 100));
                                 }
                             }
+
+                            ShowMessage($"3D结果输出完成");
+
                         }
                         catch (Exception ex)
                         {
                             ShowMessage($"{Resources.LanguageDic.reconstruct_coordinates_error}：" + ex.ToString(), Color.Red);
                         }
+
+                        ShowMessage($"开始保存数据到数据库");
 
                         if (!bDry_mode)
                         {
@@ -1381,6 +1400,8 @@ namespace OnlineMeasurement
                                 ShowMessage($"{Resources.LanguageDic.database_write_error}：{ex}", Color.Red);
                             }
                         }
+                        ShowMessage($"数据保存完成");
+
                     }
                     else
                     {
