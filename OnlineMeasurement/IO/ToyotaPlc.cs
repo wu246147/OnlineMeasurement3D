@@ -16,6 +16,8 @@ namespace OnlineMeasurement.IO
         PlcParam param = new PlcParam();
         //Dictionary<string, IoAddress> ioDict = new Dictionary<string, IoAddress>();
         ToyoPuc plc = new ToyoPuc();
+        /// <summary>同一驱动实例的 D 寄存器位写入共用此锁，防止并发读改写覆盖其他位。</summary>
+        private readonly object registerBitWriteLock = new object();
         bool _isOpen = false;
         string _errMsg = string.Empty;
         public string ErrMsg => _errMsg;
@@ -206,27 +208,32 @@ namespace OnlineMeasurement.IO
                     {
                         string io = strings[0];
                         int index = Convert.ToInt32(strings[1], 16);
-                        var read = plc.ReadUInt16(io);
-                        if (read.IsSuccess)
+                        lock (registerBitWriteLock)
                         {
-                            ushort num;
-                            if (value)
+                            var read = plc.ReadUInt16(io);
+                            if (read.IsSuccess)
                             {
-                                num = (ushort)(read.Content | (1 << index));
+                                ushort num;
+                                if (value)
+                                {
+                                    num = (ushort)(read.Content | (1 << index));
+                                }
+                                else
+                                {
+                                    num = (ushort)(read.Content & (ushort.MaxValue - (1 << index)));
+                                }
+                                Thread.Sleep(2);
+                                return plc.Write(io, num);
                             }
                             else
                             {
-                                num = (ushort)(read.Content & (ushort.MaxValue - (1 << index)));
+                                var re = new OperateResult();
+                                re.IsSuccess = false;
+                                // 保留读取整字失败的原始错误码，供上层写入失败日志定位通信问题。
+                                re.ErrorCode = read.ErrorCode;
+                                re.Message = read.Message;
+                                return re;
                             }
-                            Thread.Sleep(2);
-                            return plc.Write(io, num);
-                        }
-                        else
-                        {
-                            var re = new OperateResult();
-                            re.IsSuccess = false;
-                            re.Message = read.Message;
-                            return re;
                         }
                     }
                 }
