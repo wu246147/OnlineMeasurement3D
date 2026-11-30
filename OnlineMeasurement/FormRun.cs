@@ -38,9 +38,12 @@ namespace OnlineMeasurement
     public partial class FormRun : Form
     {
         Thread mainThread = null;
-        bool stop = true;
+        // 界面线程、主线程和两侧机器人任务共享停止标志。
+        volatile bool stop = true;
+        volatile bool robotStop = false;
 
-        bool robotStop = false;
+        // 包含首次写入，只有读回成功但值不一致时才允许再次写入。
+        private const int PlcWriteMaxAttempts = 5;
 
         System.Timers.Timer alive = new System.Timers.Timer();
         //private OmronFinsNet omronFinsNet = null;
@@ -311,7 +314,8 @@ namespace OnlineMeasurement
         /// </summary>
         /// <remarks>
         /// 由专用主线程执行，会修改运行状态、操作 PLC 和数据库，并通过界面调度更新控件。
-        /// 创建的两侧任务与心跳共用 PLC；本方法沿用现有同步和失败处理规则，不额外串行化通信。
+        /// 创建的两侧任务与心跳共用 PLC。对本流程中需要读回确认的输出，每个信号最多写入五次，
+        /// 写入或读回返回失败时立即结束主流程，连续读回不一致达到上限时记录目标值和最后读回值后退出。
         /// 主流程异常记录到日志；退出时设置停止标志、停用心跳，等待存图线程和两侧任务结束，再关闭相机。
         /// 设备初始化、模型加载和文件访问可能耗时，调用方不得在界面线程上同步执行本方法。
         /// </remarks>
@@ -471,6 +475,7 @@ namespace OnlineMeasurement
 
                     bAbort = false;
                     //信号复位
+                    ShowMessage("信号开始复位");
                     var resetReadyResult = plc.Write(camIODict["L"]["Readily"].Address, false);
                     if (!resetReadyResult.IsSuccess)
                     {
@@ -542,13 +547,41 @@ namespace OnlineMeasurement
                         ShowMessage($"{Resources.LanguageDic.start_signal_read_fail}，错误码：{lastStartResult.ErrorCode}，错误信息：{lastStartResult.Message}", Color.Red);
                         return;
                     }
-
-                    var readyResult = plc.Write(camIODict["L"]["Readily"].Address, true);
-                    if (!readyResult.IsSuccess)
+                    ShowMessage("信号复位完成");
+                    for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
                     {
-                        ShowMessage($"{Resources.LanguageDic.ready_write_fail}，错误码：{readyResult.ErrorCode}，错误信息：{readyResult.Message}", Color.Red);
+                        if (stop) return;
+
+                        var readyResult = plc.Write(camIODict["L"]["Readily"].Address, true);
+                        if (!readyResult.IsSuccess)
+                        {
+                            ShowMessage($"{Resources.LanguageDic.ready_write_fail}，错误码：{readyResult.ErrorCode}，错误信息：{readyResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        Thread.Sleep(10);
+                        var checkSignalResult = plc.ReadBool(camIODict["L"]["Readily"].Address);
+                        if (!checkSignalResult.IsSuccess)
+                        {
+                            ShowMessage($"准备信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        if (checkSignalResult.Content == true)
+                        {
+                            ShowMessage(Resources.LanguageDic.output_ready_signal);
+                            break;
+                        }
+
+                        if (attempt == PlcWriteMaxAttempts)
+                        {
+                            ShowMessage($"准备好信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{true}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                            return;
+                        }
+
+                        ShowMessage($"准备好信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                        Thread.Sleep(10);
                     }
-                    ShowMessage(Resources.LanguageDic.output_ready_signal);
 
                     lblSysStatus.BeginInvoke(new Action(() =>
                     {
@@ -807,18 +840,75 @@ namespace OnlineMeasurement
                     //{
                     //    ShowMessage(Resources.LanguageDic.check_result_readable_write_fail, Color.Red);
                     //}
-                    var runningResult = plc.Write(camIODict["L"]["Running"].Address, true);
-                    if (!runningResult.IsSuccess)
+                    for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
                     {
-                        ShowMessage($"{Resources.LanguageDic.running_write_fail}，错误码：{runningResult.ErrorCode}，错误信息：{runningResult.Message}", Color.Red);
+                        if (stop) return;
+
+                        var runningResult = plc.Write(camIODict["L"]["Running"].Address, true);
+                        if (!runningResult.IsSuccess)
+                        {
+                            ShowMessage($"{Resources.LanguageDic.running_write_fail}，错误码：{runningResult.ErrorCode}，错误信息：{runningResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        Thread.Sleep(10);
+                        var checkSignalResult = plc.ReadBool(camIODict["L"]["Running"].Address);
+                        if (!checkSignalResult.IsSuccess)
+                        {
+                            ShowMessage($"运行信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        if (checkSignalResult.Content == true)
+                        {
+                            ShowMessage("输出运行中信号true");
+                            break;
+                        }
+
+                        if (attempt == PlcWriteMaxAttempts)
+                        {
+                            ShowMessage($"运行中信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{true}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                            return;
+                        }
+
+                        ShowMessage($"运行中信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                        Thread.Sleep(10);
                     }
                     Thread.Sleep(50);
-                    var clearReadyResult = plc.Write(camIODict["L"]["Readily"].Address, false);
-                    if (!clearReadyResult.IsSuccess)
+                    for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
                     {
-                        ShowMessage($"{Resources.LanguageDic.ready_write_fail}，错误码：{clearReadyResult.ErrorCode}，错误信息：{clearReadyResult.Message}", Color.Red);
-                    }
+                        if (stop) return;
 
+                        var clearReadyResult = plc.Write(camIODict["L"]["Readily"].Address, false);
+                        if (!clearReadyResult.IsSuccess)
+                        {
+                            ShowMessage($"{Resources.LanguageDic.ready_write_fail}，错误码：{clearReadyResult.ErrorCode}，错误信息：{clearReadyResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        Thread.Sleep(10);
+                        var checkSignalResult = plc.ReadBool(camIODict["L"]["Readily"].Address);
+                        if (!checkSignalResult.IsSuccess)
+                        {
+                            ShowMessage($"准备好信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        if (checkSignalResult.Content == false)
+                        {
+                            ShowMessage($"输出准备好信号{false}");
+                            break;
+                        }
+
+                        if (attempt == PlcWriteMaxAttempts)
+                        {
+                            ShowMessage($"准备好信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{false}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                            return;
+                        }
+
+                        ShowMessage($"准备好信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                        Thread.Sleep(10);
+                    }
                     // 输出点结果信号,初始化
                     {
                         string IOName = "L";
@@ -953,6 +1043,9 @@ namespace OnlineMeasurement
 
                         Thread.Sleep(10);
                     }
+                    // 两侧任务可能在同一次轮询间隔内退出，需要在汇总结果前再次确认停止状态。
+                    if (stop || robotStop) return;
+
                     //while (!(taskR.IsCompleted))
                     //{
                     //    if (stop) return;
@@ -1448,36 +1541,182 @@ namespace OnlineMeasurement
 
 
                     //输出信号
-                    var checkResult = plc.Write(camIODict["L"]["Result"].Address, bResult);
-                    if (!checkResult.IsSuccess)
+                    for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
                     {
-                        ShowMessage($"{Resources.LanguageDic.check_result_write_fail}，错误码：{checkResult.ErrorCode}，错误信息：{checkResult.Message}", Color.Red);
+                        if (stop) return;
+
+                        var checkResult = plc.Write(camIODict["L"]["Result"].Address, bResult);
+                        if (!checkResult.IsSuccess)
+                        {
+                            ShowMessage($"{Resources.LanguageDic.check_result_write_fail}，错误码：{checkResult.ErrorCode}，错误信息：{checkResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        Thread.Sleep(10);
+                        var checkSignalResult = plc.ReadBool(camIODict["L"]["Result"].Address);
+                        if (!checkSignalResult.IsSuccess)
+                        {
+                            ShowMessage($"结果信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        if (checkSignalResult.Content == bResult)
+                        {
+                            ShowMessage($"输出Result信号{bResult}");
+                            break;
+                        }
+
+                        if (attempt == PlcWriteMaxAttempts)
+                        {
+                            ShowMessage($"结果信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{bResult}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                            return;
+                        }
+
+                        ShowMessage($"结果信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                        Thread.Sleep(10);
                     }
-                    var resultOk = plc.Write(camIODict["L"]["ResultOK"].Address, bResult);
-                    if (!resultOk.IsSuccess)
+                    Thread.Sleep(50);
+                    for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
                     {
-                        ShowMessage($"{Resources.LanguageDic.check_result_ok_write_fail}，错误码：{resultOk.ErrorCode}，错误信息：{resultOk.Message}", Color.Red);
+                        if (stop) return;
+
+                        var resultOk = plc.Write(camIODict["L"]["ResultOK"].Address, bResult);
+                        if (!resultOk.IsSuccess)
+                        {
+                            ShowMessage($"{Resources.LanguageDic.check_result_ok_write_fail}，错误码：{resultOk.ErrorCode}，错误信息：{resultOk.Message}", Color.Red);
+                            return;
+                        }
+
+                        Thread.Sleep(10);
+                        var checkSignalResult = plc.ReadBool(camIODict["L"]["ResultOK"].Address);
+                        if (!checkSignalResult.IsSuccess)
+                        {
+                            ShowMessage($"ResultOK信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        if (checkSignalResult.Content == bResult)
+                        {
+                            ShowMessage($"输出ResultOK信号{bResult}");
+                            break;
+                        }
+
+                        if (attempt == PlcWriteMaxAttempts)
+                        {
+                            ShowMessage($"ResultOK 信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{bResult}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                            return;
+                        }
+
+                        ShowMessage($"ResultOK 信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                        Thread.Sleep(10);
+                    }
+                    Thread.Sleep(50);
+                    for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
+                    {
+                        if (stop) return;
+
+                        var resultNg = plc.Write(camIODict["L"]["ResultNG"].Address, !bResult);
+                        if (!resultNg.IsSuccess)
+                        {
+                            ShowMessage($"{Resources.LanguageDic.check_result_ng_write_fail}，错误码：{resultNg.ErrorCode}，错误信息：{resultNg.Message}", Color.Red);
+                            return;
+                        }
+
+                        Thread.Sleep(10);
+                        var checkSignalResult = plc.ReadBool(camIODict["L"]["ResultNG"].Address);
+                        if (!checkSignalResult.IsSuccess)
+                        {
+                            ShowMessage($"ResultNG信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        if (checkSignalResult.Content == !bResult)
+                        {
+                            ShowMessage($"输出ResultNG信号{!bResult}");
+                            break;
+                        }
+
+                        if (attempt == PlcWriteMaxAttempts)
+                        {
+                            ShowMessage($"ResultNG 信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{!bResult}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                            return;
+                        }
+
+                        ShowMessage($"ResultNG 信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                        Thread.Sleep(10);
+                    }
+                    Thread.Sleep(50);
+                    for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
+                    {
+                        if (stop) return;
+
+                        var checkFinishResult = plc.Write(camIODict["L"]["Check_Finish"].Address, true);
+                        if (!checkFinishResult.IsSuccess)
+                        {
+                            ShowMessage($"{Resources.LanguageDic.check_result_readable_write_fail}，错误码：{checkFinishResult.ErrorCode}，错误信息：{checkFinishResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        Thread.Sleep(10);
+                        var checkSignalResult = plc.ReadBool(camIODict["L"]["Check_Finish"].Address);
+                        if (!checkSignalResult.IsSuccess)
+                        {
+                            ShowMessage($"检测完成信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        if (checkSignalResult.Content == true)
+                        {
+                            ShowMessage($"输出检测完成信号{true}");
+                            break;
+                        }
+
+                        if (attempt == PlcWriteMaxAttempts)
+                        {
+                            ShowMessage($"检测完成信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{true}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                            return;
+                        }
+
+                        ShowMessage($"检测完成信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                        Thread.Sleep(10);
+                    }
+                    Thread.Sleep(50);
+                    for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
+                    {
+                        if (stop) return;
+
+                        var clearRunningResult = plc.Write(camIODict["L"]["Running"].Address, false);
+                        if (!clearRunningResult.IsSuccess)
+                        {
+                            ShowMessage($"{Resources.LanguageDic.running_write_fail}，错误码：{clearRunningResult.ErrorCode}，错误信息：{clearRunningResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        Thread.Sleep(10);
+                        var checkSignalResult = plc.ReadBool(camIODict["L"]["Running"].Address);
+                        if (!checkSignalResult.IsSuccess)
+                        {
+                            ShowMessage($"运行中信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                            return;
+                        }
+
+                        if (checkSignalResult.Content == false)
+                        {
+                            ShowMessage($"输出运行中信号{false}");
+                            break;
+                        }
+
+                        if (attempt == PlcWriteMaxAttempts)
+                        {
+                            ShowMessage($"运行中信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{false}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                            return;
+                        }
+
+                        ShowMessage($"运行中信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                        Thread.Sleep(10);
                     }
 
-                    var resultNg = plc.Write(camIODict["L"]["ResultNG"].Address, !bResult);
-                    if (!resultNg.IsSuccess)
-                    {
-                        ShowMessage($"{Resources.LanguageDic.check_result_ng_write_fail}，错误码：{resultNg.ErrorCode}，错误信息：{resultNg.Message}", Color.Red);
-                    }
-
-
-
-
-                    var checkFinishResult = plc.Write(camIODict["L"]["Check_Finish"].Address, true);
-                    if (!checkFinishResult.IsSuccess)
-                    {
-                        ShowMessage($"{Resources.LanguageDic.check_result_readable_write_fail}，错误码：{checkFinishResult.ErrorCode}，错误信息：{checkFinishResult.Message}", Color.Red);
-                    }
-                    var clearRunningResult = plc.Write(camIODict["L"]["Running"].Address, false);
-                    if (!clearRunningResult.IsSuccess)
-                    {
-                        ShowMessage($"{Resources.LanguageDic.running_write_fail}，错误码：{clearRunningResult.ErrorCode}，错误信息：{clearRunningResult.Message}", Color.Red);
-                    }
+                    Thread.Sleep(50);
 
                     lblSysStatus.BeginInvoke(new Action(() =>
                     {
@@ -1579,7 +1818,8 @@ namespace OnlineMeasurement
         /// <param name="数据超差">输入输出的尺寸合格标志；沿用调用方初值，任一轴偏差超出测点上下限时置为 false。</param>
         /// <remarks>
         /// 由本侧后台任务调用；同侧相机和参数在任务结束前须保持有效，调用方应等待任务结束后读取输出集合。
-        /// 与另一侧任务和心跳共用 PLC，并访问停止标志、界面及存图队列；保留现有同步方式，不保证任意并发调用安全。
+        /// 与另一侧任务和心跳共用 PLC。反馈点位号和拍照完成信号最多写入五次，
+        /// 读写失败或达到读回校验上限时设置 robotStop 后退出，由主流程结束当前检测。
         /// 本方法不关闭调用方传入的设备和模型；未在内部处理的异常由外层 Task 保存并由主流程检查。
         /// </remarks>
         private void RobotRun(string path, BaslerCamera.Cam cam,IRobot robot, CamSetting camSetting, CarSetting carSetting, OLM oLM, string camName,
@@ -1650,12 +1890,42 @@ namespace OnlineMeasurement
                 }
 
                 //点位号反馈
-                var writepointNumList = plc.Write(IO["Feedback_Check_Point_NO"].Address, pointNum);
-                if (!writepointNumList.IsSuccess)
+                for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
                 {
-                    ShowMessage(camName + $"{Resources.LanguageDic.Point_number_writing_failed}，错误码：{writepointNumList.ErrorCode}，错误信息：{writepointNumList.Message}", Color.Red);
-                    robotStop = true;
-                    return;
+                    if (stop || robotStop) return;
+
+                    var writepointNumList = plc.Write(IO["Feedback_Check_Point_NO"].Address, pointNum);
+                    if (!writepointNumList.IsSuccess)
+                    {
+                        robotStop = true;
+                        ShowMessage(camName + $"{Resources.LanguageDic.Point_number_writing_failed}，错误码：{writepointNumList.ErrorCode}，错误信息：{writepointNumList.Message}", Color.Red);
+                        return;
+                    }
+
+                    Thread.Sleep(10);
+                    var checkSignalResult = plc.ReadInt16(IO["Feedback_Check_Point_NO"].Address);
+                    if (!checkSignalResult.IsSuccess)
+                    {
+                        robotStop = true;
+                        ShowMessage($"反馈检测点信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                        return;
+                    }
+
+                    if (checkSignalResult.Content == pointNum)
+                    {
+                        ShowMessage($"输出反馈检测点信号{pointNum}");
+                        break;
+                    }
+
+                    if (attempt == PlcWriteMaxAttempts)
+                    {
+                        robotStop = true;
+                        ShowMessage($"{camName} 反馈检测点信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{pointNum}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                        return;
+                    }
+
+                    ShowMessage($"{camName} 反馈检测点信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                    Thread.Sleep(10);
                 }
 
                 ShowMessage(camName + $"{Resources.LanguageDic.Waiting_for_the_signal_that_the_camera_posture_is_in_place}ON");
@@ -2160,16 +2430,44 @@ namespace OnlineMeasurement
 
                 //Led_Light(camName, false, false);
                 ShowMessage($"{camName}_{pointNum}{Resources.LanguageDic.take_photo_finish}，{Resources.LanguageDic.use_time2}{sp.ElapsedMilliseconds}ms");
+                for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
+                {
+                    if (stop || robotStop) return;
 
-                var acqFinishOnResult = plc.Write(IO["Acq_Finish"].Address, true);
-                if (!acqFinishOnResult.IsSuccess)
-                {
-                    ShowMessage(camName + $"{Resources.LanguageDic.take_photo_finish_write_fail}，错误码：{acqFinishOnResult.ErrorCode}，错误信息：{acqFinishOnResult.Message}", Color.Red);
+                    var acqFinishOnResult = plc.Write(IO["Acq_Finish"].Address, true);
+                    if (!acqFinishOnResult.IsSuccess)
+                    {
+                        robotStop = true;
+                        ShowMessage(camName + $"{Resources.LanguageDic.take_photo_finish_write_fail}，错误码：{acqFinishOnResult.ErrorCode}，错误信息：{acqFinishOnResult.Message}", Color.Red);
+                        return;
+                    }
+
+                    Thread.Sleep(10);
+                    var checkSignalResult = plc.ReadBool(IO["Acq_Finish"].Address);
+                    if (!checkSignalResult.IsSuccess)
+                    {
+                        robotStop = true;
+                        ShowMessage($"取像完成信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                        return;
+                    }
+
+                    if (checkSignalResult.Content == true)
+                    {
+                        ShowMessage($"输出取像完成信号{true}");
+                        break;
+                    }
+
+                    if (attempt == PlcWriteMaxAttempts)
+                    {
+                        robotStop = true;
+                        ShowMessage($"{camName} 取像完成信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{true}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                        return;
+                    }
+
+                    ShowMessage($"{camName} 取像完成信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                    Thread.Sleep(10);
                 }
-                else
-                {
-                    ShowMessage(camName + $"{Resources.LanguageDic.take_photo_finish_write}ON");
-                }
+
                 ShowMessage(camName + $"{Resources.LanguageDic.Waiting_for_the_signal_that_the_camera_posture_is_in_place}OFF");
                 sp.Restart();
                 while (true)
@@ -2206,26 +2504,84 @@ namespace OnlineMeasurement
                     Thread.Sleep(10);
                 }
 
+                //复位
+
                 //反馈点位号
-                var clearPointNumberResult = plc.Write(IO["Feedback_Check_Point_NO"].Address, 0);
-                if (!clearPointNumberResult.IsSuccess)
+                for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
                 {
-                    ShowMessage(camName + $"{Resources.LanguageDic.Point_number_writing_failed}，错误码：{clearPointNumberResult.ErrorCode}，错误信息：{clearPointNumberResult.Message}", Color.Red);
-                    robotStop = true;
+                    if (stop || robotStop) return;
 
-                    return;
+                    var clearPointNumberResult = plc.Write(IO["Feedback_Check_Point_NO"].Address, 0);
+                    if (!clearPointNumberResult.IsSuccess)
+                    {
+                        robotStop = true;
+                        ShowMessage(camName + $"{Resources.LanguageDic.Point_number_writing_failed}，错误码：{clearPointNumberResult.ErrorCode}，错误信息：{clearPointNumberResult.Message}", Color.Red);
+                        return;
+                    }
+
+                    Thread.Sleep(10);
+                    var checkSignalResult = plc.ReadInt16(IO["Feedback_Check_Point_NO"].Address);
+                    if (!checkSignalResult.IsSuccess)
+                    {
+                        robotStop = true;
+                        ShowMessage($"反馈检测点信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                        return;
+                    }
+
+                    if (checkSignalResult.Content == 0)
+                    {
+                        ShowMessage($"输出反馈检测点信号{0}");
+                        break;
+                    }
+
+                    if (attempt == PlcWriteMaxAttempts)
+                    {
+                        robotStop = true;
+                        ShowMessage($"{camName} 反馈检测点信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{0}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                        return;
+                    }
+
+                    ShowMessage($"{camName} 反馈检测点信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                    Thread.Sleep(10);
                 }
-
-
+                Thread.Sleep(50);
                 //拍照完成
-                var acqFinishOffResult = plc.Write(IO["Acq_Finish"].Address, false);
-                if (!acqFinishOffResult.IsSuccess)
+                for (int attempt = 1; attempt <= PlcWriteMaxAttempts; attempt++)
                 {
-                    ShowMessage(camName + $"{Resources.LanguageDic.take_photo_finish_write_fail}，错误码：{acqFinishOffResult.ErrorCode}，错误信息：{acqFinishOffResult.Message}", Color.Red);
-                }
-                else
-                {
-                    ShowMessage(camName + $"{Resources.LanguageDic.take_photo_finish_write}OFF");
+                    if (stop || robotStop) return;
+
+                    var acqFinishOnResult = plc.Write(IO["Acq_Finish"].Address, false);
+                    if (!acqFinishOnResult.IsSuccess)
+                    {
+                        robotStop = true;
+                        ShowMessage(camName + $"{Resources.LanguageDic.take_photo_finish_write_fail}，错误码：{acqFinishOnResult.ErrorCode}，错误信息：{acqFinishOnResult.Message}", Color.Red);
+                        return;
+                    }
+
+                    Thread.Sleep(10);
+                    var checkSignalResult = plc.ReadBool(IO["Acq_Finish"].Address);
+                    if (!checkSignalResult.IsSuccess)
+                    {
+                        robotStop = true;
+                        ShowMessage($"取像完成信号读取失败，错误码：{checkSignalResult.ErrorCode}，错误信息：{checkSignalResult.Message}", Color.Red);
+                        return;
+                    }
+
+                    if (checkSignalResult.Content == false)
+                    {
+                        ShowMessage($"输出取像完成信号{false}");
+                        break;
+                    }
+
+                    if (attempt == PlcWriteMaxAttempts)
+                    {
+                        robotStop = true;
+                        ShowMessage($"{camName} 取像完成信号写入{PlcWriteMaxAttempts}次后仍未确认，目标值：{false}，最后读回值：{checkSignalResult.Content}", Color.Red);
+                        return;
+                    }
+
+                    ShowMessage($"{camName} 取像完成信号读回值与目标值不一致，准备第{attempt + 1}次写入", Color.Red);
+                    Thread.Sleep(10);
                 }
 
                 ShowMessage(camName + $"{Resources.LanguageDic.Start_calculating_coordinates}");

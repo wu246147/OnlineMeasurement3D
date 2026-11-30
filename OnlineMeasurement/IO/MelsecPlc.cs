@@ -18,6 +18,8 @@ namespace OnlineMeasurement.IO
         //Dictionary<string, IoAddress> ioDict = new Dictionary<string, IoAddress>();
 
         MelsecMcNet plc = new MelsecMcNet();
+        /// <summary>同一驱动实例的 D 寄存器位写入共用此锁，防止并发读改写覆盖其他位。</summary>
+        private readonly object registerBitWriteLock = new object();
         bool _isOpen = false;
         string _errMsg = string.Empty;
         public string ErrMsg => _errMsg;
@@ -174,7 +176,8 @@ namespace OnlineMeasurement.IO
         /// <exception cref="OverflowException">D 位地址中的位号超出 Int32 可表示的范围。</exception>
         /// <remarks>
         /// 会同步读取并修改 PLC 数据，不创建或关闭连接。
-        /// 读整字再写回未在本方法内加锁，调用方仍需协调并发修改同一寄存器的操作。
+        /// 同一驱动实例的 D 寄存器位写入从预读到写回均持有同一把锁，防止心跳和检测线程覆盖对方修改的位。
+        /// 同一寄存器还须与其他整字写入来源协调，例如 PLC 程序或其他连接实例。
         /// </remarks>
         public OperateResult Write(string eDO, bool value)
         {
@@ -189,29 +192,32 @@ namespace OnlineMeasurement.IO
                     {
                         string io = strings[0];
                         int index = Convert.ToInt32(strings[1], 16);
-                        var read = plc.ReadUInt16(io);
-                        if (read.IsSuccess)
+                        lock (registerBitWriteLock)
                         {
-                            ushort num;
-                            if (value)
+                            var read = plc.ReadUInt16(io);
+                            if (read.IsSuccess)
                             {
-                                num = (ushort)(read.Content | (1 << index));
+                                ushort num;
+                                if (value)
+                                {
+                                    num = (ushort)(read.Content | (1 << index));
+                                }
+                                else
+                                {
+                                    num = (ushort)(read.Content & (ushort.MaxValue - (1 << index)));
+                                }
+                                Thread.Sleep(2);
+                                return plc.Write(io, num);
                             }
                             else
                             {
-                                num = (ushort)(read.Content & (ushort.MaxValue - (1 << index)));
+                                var re = new OperateResult();
+                                re.IsSuccess = false;
+                                // 保留读取整字失败的原始错误码，供上层写入失败日志定位通信问题。
+                                re.ErrorCode = read.ErrorCode;
+                                re.Message = read.Message;
+                                return re;
                             }
-                            Thread.Sleep(2);
-                            return plc.Write(io, num);
-                        }
-                        else
-                        {
-                            var re = new OperateResult();
-                            re.IsSuccess = false;
-                            // 保留读取整字失败的原始错误码，供上层写入失败日志定位通信问题。
-                            re.ErrorCode = read.ErrorCode;
-                            re.Message = read.Message;
-                            return re;
                         }
                     }
                 }
